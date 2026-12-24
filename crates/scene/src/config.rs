@@ -429,8 +429,14 @@ pub struct AppSettings {
     /// (via `Windows.System.UserProfile.LockScreen`, restoring the original when disabled; default `false`).
     #[serde(default)]
     pub sync_windows_lockscreen: bool,
-    /// Automatically check GitHub Releases for newer `frame-rust` versions on startup (default `true`).
+    /// Automatically check GitHub Releases for newer `frame-rust` versions on startup and every
+    /// few hours (default `true`).
     pub check_for_updates: bool,
+    /// Install updates without asking while the computer is not in use (Windows, default `false`).
+    pub auto_install_updates: bool,
+    /// The last version that was installed that way, successfully or not; it is not tried again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_update_attempted: Option<String>,
     /// Whether the user has completed or skipped the first-run setup wizard.
     pub onboarding_completed: bool,
     /// Whether the user has dismissed the Steam Workshop first-visit info guide.
@@ -527,6 +533,8 @@ impl Default for AppSettings {
             sync_windows_wallpaper: true,
             sync_windows_lockscreen: false,
             check_for_updates: true,
+            auto_install_updates: false,
+            auto_update_attempted: None,
             onboarding_completed: false,
             workshop_notice_dismissed: false,
             playlist_interval_minutes: 0,

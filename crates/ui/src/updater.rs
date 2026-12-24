@@ -554,8 +554,8 @@ where
 const LINUX_NO_SELF_UPDATE: &str = "Self-update is not available on Linux. Download the new version from the releases page or update through your package manager.";
 
 /// Starts the updater helper, which waits for `wait_pid` (this manager), runs
-/// `msiexec.exe /i <msi> /passive /norestart` and starts the new version; see
-/// [`crate::update_helper`].
+/// `msiexec.exe /i <msi> /passive /norestart` and starts the new version, only in the tray if
+/// `start_minimized`; see [`crate::update_helper`].
 ///
 /// Must be called ONLY right before `frame-rust.exe` terminates (after stopping workers,
 /// closing UI/tray, and dropping the single-instance mutex).
@@ -564,10 +564,11 @@ pub fn launch_detached_msi_upgrade(
     msi_path: &Path,
     wait_pid: u32,
     relaunch_exe: Option<&Path>,
+    start_minimized: bool,
 ) -> Result<(), String> {
     let program = std::env::current_exe()
         .map_err(|e| format!("failed to find this program for the updater: {e}"))?;
-    crate::update_helper::spawn(&program, msi_path, wait_pid, relaunch_exe)
+    crate::update_helper::spawn(&program, msi_path, wait_pid, relaunch_exe, start_minimized)
 }
 
 #[cfg(target_os = "linux")]
@@ -575,6 +576,7 @@ pub fn launch_detached_msi_upgrade(
     _msi_path: &Path,
     _wait_pid: u32,
     _relaunch_exe: Option<&Path>,
+    _start_minimized: bool,
 ) -> Result<(), String> {
     Err(LINUX_NO_SELF_UPDATE.to_string())
 }
@@ -1116,7 +1118,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, LINUX_NO_SELF_UPDATE);
         assert_eq!(stages, ["error"]);
-        assert!(launch_detached_msi_upgrade(Path::new("/tmp/a.msi"), 1, None).is_err());
+        assert!(launch_detached_msi_upgrade(Path::new("/tmp/a.msi"), 1, None, false).is_err());
     }
 
     #[cfg(windows)]

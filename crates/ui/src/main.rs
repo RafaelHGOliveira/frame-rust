@@ -83,6 +83,7 @@ fn run_update_mode() -> bool {
             std::path::Path::new(msi),
             std::process::id(),
             program.as_deref(),
+            false,
         ) {
             eprintln!("{err}");
             std::process::exit(1);

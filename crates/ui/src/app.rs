@@ -51,8 +51,8 @@ use crate::sources::{
 use crate::supervisor::WallpaperSupervisor;
 use crate::supervisor::connected_monitors;
 use crate::updater::{
-    CURRENT_VERSION, UpdateCheckResult, UpdateDownloadProgress, check_for_updates,
-    download_msi_with_progress, is_portable_install, launch_detached_msi_upgrade,
+    CURRENT_VERSION, UpdateCheckResult, UpdateDownloadProgress, is_portable_install,
+    launch_detached_msi_upgrade,
 };
 #[cfg(target_os = "linux")]
 use crate::window::{
@@ -77,6 +77,8 @@ use crate::youtube::{
 mod picker;
 #[path = "app_trial.rs"]
 mod trying;
+#[path = "app_update.rs"]
+mod updating;
 
 /// Longest time between two looks at the rotation timers; listing the monitors has a cost.
 const ROTATION_CHECK_INTERVAL: Duration = Duration::from_secs(10);
@@ -586,6 +588,7 @@ pub struct UiApp {
     update_download_in_flight: bool,
     pending_update_msi: Option<PathBuf>,
     latest_update: Option<UpdateCheckResult>,
+    updates: updating::UpdateSchedule,
     we_installed: bool,
     watcher: WorkshopFolderWatcher,
     accent: WindowsAccentPalette,
@@ -735,8 +738,6 @@ impl UiApp {
         let watcher = WorkshopFolderWatcher::new(ws_dir);
         let accent = read_windows_accent_palette();
 
-        let auto_check_updates = settings.check_for_updates && config.max_seconds.is_none();
-
         let hotkeys = if settings.global_hotkeys_enabled {
             GlobalHotkeys::register_default().ok()
         } else {
@@ -795,6 +796,7 @@ impl UiApp {
             update_download_in_flight: false,
             pending_update_msi: None,
             latest_update: None,
+            updates: updating::UpdateSchedule::new(),
             we_installed,
             watcher,
             accent,
@@ -816,14 +818,6 @@ impl UiApp {
         };
         app.sync_global_hotkeys();
         app.sync_tray_playlists();
-
-        if auto_check_updates {
-            let tx = app.update_tx.clone();
-            std::thread::spawn(move || {
-                let res = check_for_updates();
-                let _ = tx.send(res);
-            });
-        }
 
         if let Some(backup) = recovered_from {
             tracing::warn!("settings were unreadable; kept as {}", backup.display());
@@ -1203,32 +1197,15 @@ impl UiApp {
                 self.push_state_to_ui(Some(toast));
             }
             while let Ok(upd) = self.update_rx.try_recv() {
-                let notify_toast = if let Some(ref err) = upd.error {
-                    tracing::warn!("update check failed: {err}");
-                    None
-                } else if upd.update_available {
-                    let version = upd.latest_version.as_deref().unwrap_or("new").to_string();
-                    Some(UiToast {
-                        kind: "info".into(),
-                        message: self.tr_ui_fmt(
-                            "toast.updateAvailable",
-                            "Update {version} is available",
-                            &[("version", version.as_str())],
-                        ),
-                    })
-                } else {
-                    None
-                };
-                self.latest_update = Some(upd);
-                if self.session.is_some() {
-                    self.push_state_to_ui(notify_toast);
-                }
+                self.receive_update_check(upd);
             }
+            self.tick_updates();
             let mut latest_prog: Option<UpdateDownloadProgress> = None;
             while let Ok(p) = self.update_progress_rx.try_recv() {
                 latest_prog = Some(p);
             }
             if let Some(prog) = latest_prog
+                && !self.updates.is_automatic()
                 && let Some(ref session) = self.session
             {
                 session.push_update_progress(&prog);
@@ -1237,6 +1214,10 @@ impl UiApp {
                 self.update_download_in_flight = false;
                 match dl_res {
                     Ok(msi_path) => {
+                        if !self.may_install_update() {
+                            let _ = std::fs::remove_file(&msi_path);
+                            continue;
+                        }
                         tracing::info!(
                             msi = %msi_path.display(),
                             "update installer verified; shutting down frame-rust for clean upgrade"
@@ -1244,6 +1225,10 @@ impl UiApp {
                         self.pending_update_msi = Some(msi_path);
                         self.running = false;
                         break;
+                    }
+                    Err(err) if self.updates.is_automatic() => {
+                        tracing::warn!("automatic update failed: {err}");
+                        self.updates.take_over();
                     }
                     Err(err) => {
                         self.push_state_to_ui(Some(UiToast {
@@ -1501,9 +1486,13 @@ impl UiApp {
         // automatically relaunches the upgraded `frame-rust.exe`.
         if let Some(msi_path) = self.pending_update_msi.take() {
             let current_exe = std::env::current_exe().ok();
-            if let Err(err) =
-                launch_detached_msi_upgrade(&msi_path, std::process::id(), current_exe.as_deref())
-            {
+            if let Err(err) = launch_detached_msi_upgrade(
+                &msi_path,
+                std::process::id(),
+                current_exe.as_deref(),
+                // Nobody is there to look at the window.
+                self.updates.is_automatic(),
+            ) {
                 tracing::error!(error = %err, "failed to launch detached MSI updater");
                 return Err(err);
             }
@@ -2729,6 +2718,7 @@ impl UiApp {
                 sync_windows_wallpaper,
                 sync_windows_lockscreen,
                 check_for_updates,
+                auto_install_updates,
                 playlist_interval_minutes,
                 playlist_favorites_only,
                 playlist_shuffle,
@@ -2849,6 +2839,9 @@ impl UiApp {
                 }
                 if let Some(upd_chk) = check_for_updates {
                     self.settings.check_for_updates = upd_chk;
+                }
+                if let Some(install) = auto_install_updates {
+                    self.settings.auto_install_updates = install;
                 }
                 if let Some(mins) = playlist_interval_minutes {
                     let mins = mins.min(1440);
@@ -3621,7 +3614,6 @@ impl UiApp {
                 }
             },
             UiRequest::CheckForUpdates => {
-                let tx = self.update_tx.clone();
                 self.push_state_to_ui(Some(UiToast {
                     kind: "info".into(),
                     message: self.tr_ui(
@@ -3629,10 +3621,7 @@ impl UiApp {
                         "Checking GitHub Releases for updates…",
                     ),
                 }));
-                std::thread::spawn(move || {
-                    let res = check_for_updates();
-                    let _ = tx.send(res);
-                });
+                self.check_updates_now();
             }
             UiRequest::InstallUpdate {
                 msi_url,
@@ -3653,34 +3642,10 @@ impl UiApp {
                     return;
                 }
                 if let Some(url) = msi_url {
-                    if self.update_download_in_flight {
-                        return;
+                    self.updates.take_over();
+                    if !self.update_download_in_flight {
+                        self.start_update_download(url, msi_name);
                     }
-                    self.update_download_in_flight = true;
-                    let tx = self.install_update_tx.clone();
-                    let ptx = self.update_progress_tx.clone();
-                    let expected_size = self.latest_update.as_ref().and_then(|u| u.msi_size_bytes);
-                    let expected_sha256 = self
-                        .latest_update
-                        .as_ref()
-                        .and_then(|u| u.msi_sha256.clone());
-                    let sha256sums_url = self
-                        .latest_update
-                        .as_ref()
-                        .and_then(|u| u.sha256sums_url.clone());
-                    std::thread::spawn(move || {
-                        let res = download_msi_with_progress(
-                            &url,
-                            msi_name.as_deref(),
-                            expected_size,
-                            expected_sha256.as_deref(),
-                            sha256sums_url.as_deref(),
-                            |prog| {
-                                let _ = ptx.send(prog);
-                            },
-                        );
-                        let _ = tx.send(res);
-                    });
                 } else if let Some(url) = release_url {
                     let _ = open_external_uri(&url);
                 }
