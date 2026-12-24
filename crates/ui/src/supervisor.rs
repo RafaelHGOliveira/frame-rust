@@ -1622,7 +1622,7 @@ impl WallpaperSupervisor {
                 any = true;
             }
         }
-        any.then(|| (total_bytes as f32) / (1024.0 * 1024.0))
+        any.then_some((total_bytes as f32) / (1024.0 * 1024.0))
     }
 
     /// Builds a serializable snapshot of the supervisor state for the UI.

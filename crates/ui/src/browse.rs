@@ -316,7 +316,7 @@ impl<F: FnMut(usize)> Walk<'_, F> {
         };
         if is_project {
             let parent = dir.parent().filter(|_| depth > 0);
-            let folder = parent.map(&relative).unwrap_or_default();
+            let folder = parent.map(relative).unwrap_or_default();
             if let Some(item) = project_item(dir, root, &folder) {
                 self.push(item);
             }

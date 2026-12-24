@@ -172,7 +172,7 @@ fn memory_kib(pid: u32) -> Option<u64> {
 /// Memory of the workers and their helper processes in MiB.
 pub(crate) fn tree_memory_mb(roots: &[u32]) -> Option<f32> {
     let total: u64 = process_tree(roots).into_iter().filter_map(memory_kib).sum();
-    (total > 0).then(|| total as f32 / 1024.0)
+    (total > 0).then_some(total as f32 / 1024.0)
 }
 
 /// Time the watchdog leaves workers to exit on their `SIGTERM` after the UI died.
