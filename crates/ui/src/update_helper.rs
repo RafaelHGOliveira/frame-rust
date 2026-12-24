@@ -73,21 +73,28 @@ impl HelperRequest {
     }
 }
 
-/// Copies `program` next to the installer and starts the copy as the helper. It returns at once;
-/// the caller has to exit for the installation to go on.
+fn updates_dir(msi: &Path) -> PathBuf {
+    msi.parent()
+        .map_or_else(std::env::temp_dir, Path::to_path_buf)
+}
+
+/// Copies `program` next to the installer, to be started as the helper with [`spawn`].
+pub(crate) fn prepare(program: &Path, msi: &Path) -> Result<PathBuf, String> {
+    let dir = updates_dir(msi);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("failed to prepare updater dir `{}`: {e}", dir.display()))?;
+    copy_helper(program, &dir)
+}
+
+/// Starts the copy made by [`prepare`]. It returns at once; the caller has to exit for the
+/// installation to go on.
 pub(crate) fn spawn(
-    program: &Path,
+    helper: &Path,
     msi: &Path,
     wait_pid: u32,
     relaunch: Option<&Path>,
     minimized: bool,
 ) -> Result<(), String> {
-    let dir = msi
-        .parent()
-        .map_or_else(std::env::temp_dir, Path::to_path_buf);
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("failed to prepare updater dir `{}`: {e}", dir.display()))?;
-    let helper = copy_helper(program, &dir)?;
     let request = HelperRequest {
         msi: msi.to_path_buf(),
         wait_pid,
@@ -97,7 +104,7 @@ pub(crate) fn spawn(
     Command::new(helper)
         .args(request.to_args())
         // Not the install folder, which the installer is about to change.
-        .current_dir(&dir)
+        .current_dir(updates_dir(msi))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
