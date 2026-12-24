@@ -586,9 +586,12 @@ pub struct UiApp {
     install_update_tx: Sender<Result<PathBuf, String>>,
     install_update_rx: Receiver<Result<PathBuf, String>>,
     update_download_in_flight: bool,
-    pending_update_msi: Option<PathBuf>,
+    /// The verified installer and the copy of this program that will run it.
+    pending_update: Option<(PathBuf, PathBuf)>,
     latest_update: Option<UpdateCheckResult>,
     updates: updating::UpdateSchedule,
+    /// Wallpapers were paused before an automatic update: pause them again once they start.
+    resume_paused: bool,
     we_installed: bool,
     watcher: WorkshopFolderWatcher,
     accent: WindowsAccentPalette,
@@ -701,6 +704,11 @@ impl UiApp {
             settings.language = detect_system_language().to_string();
             let _ = settings.save(&config_path);
         }
+        // Only for the start right after the update.
+        let resume_paused = std::mem::take(&mut settings.resume_paused);
+        if resume_paused {
+            let _ = settings.save(&config_path);
+        }
         // Reconcile displayed auto-start toggle with live HKCU Run + StartupApproved state
         // (read-only unless an existing Run entry points to a deleted moved/old `.exe`).
         settings.start_with_windows = crate::autostart::reconcile_autostart_on_launch();
@@ -794,9 +802,10 @@ impl UiApp {
             install_update_tx,
             install_update_rx,
             update_download_in_flight: false,
-            pending_update_msi: None,
+            pending_update: None,
             latest_update: None,
             updates: updating::UpdateSchedule::new(),
+            resume_paused,
             we_installed,
             watcher,
             accent,
@@ -1211,32 +1220,7 @@ impl UiApp {
                 session.push_update_progress(&prog);
             }
             while let Ok(dl_res) = self.install_update_rx.try_recv() {
-                self.update_download_in_flight = false;
-                match dl_res {
-                    Ok(msi_path) => {
-                        if !self.may_install_update() {
-                            let _ = std::fs::remove_file(&msi_path);
-                            continue;
-                        }
-                        tracing::info!(
-                            msi = %msi_path.display(),
-                            "update installer verified; shutting down frame-rust for clean upgrade"
-                        );
-                        self.pending_update_msi = Some(msi_path);
-                        self.running = false;
-                        break;
-                    }
-                    Err(err) if self.updates.is_automatic() => {
-                        tracing::warn!("automatic update failed: {err}");
-                        self.updates.take_over();
-                    }
-                    Err(err) => {
-                        self.push_state_to_ui(Some(UiToast {
-                            kind: "error".into(),
-                            message: err,
-                        }));
-                    }
-                }
+                self.receive_installer(dl_res);
             }
             if !self.running {
                 break;
@@ -1484,17 +1468,22 @@ impl UiApp {
         // If shutting down for an auto-update, spawn the detached MSI upgrade helper AFTER all
         // workers, UI handles, and mutexes are released so `msiexec` overwrites cleanly and
         // automatically relaunches the upgraded `frame-rust.exe`.
-        if let Some(msi_path) = self.pending_update_msi.take() {
+        if let Some((msi_path, helper)) = self.pending_update.take() {
             let current_exe = std::env::current_exe().ok();
+            // Nobody is there to look at the window after an automatic update.
+            let minimized = self.updates.is_automatic();
             if let Err(err) = launch_detached_msi_upgrade(
+                &helper,
                 &msi_path,
                 std::process::id(),
                 current_exe.as_deref(),
-                // Nobody is there to look at the window.
-                self.updates.is_automatic(),
+                minimized,
             ) {
                 tracing::error!(error = %err, "failed to launch detached MSI updater");
-                return Err(err);
+                // The wallpapers are already gone; do not leave the user without the program.
+                if !updating::restart_program(current_exe.as_deref(), minimized) {
+                    return Err(err);
+                }
             }
         }
         Ok(())
@@ -1709,6 +1698,12 @@ impl UiApp {
                     all_ok = false;
                 }
             }
+        }
+        if all_ok
+            && std::mem::take(&mut self.resume_paused)
+            && let Err(err) = self.supervisor.set_paused(true, &self.settings)
+        {
+            tracing::warn!("could not pause the wallpapers again: {err}");
         }
         all_ok
     }
